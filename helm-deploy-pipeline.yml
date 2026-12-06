@@ -1,0 +1,290 @@
+trigger: none
+
+parameters:
+  # Namespace
+  - name: airflowNamespace
+    displayName: "Target Airflow Namespace"
+    type: string
+    default: "ns-latam-test"
+
+  # Branch to deploy manifests from
+  - name: branch
+    displayName: "Repo branch (for Helm/values manifests)"
+    type: string
+    default: master
+    values:
+      - feature/dbt-pipeline
+      - airflow-setup
+      - development
+      - master
+
+  # Azure DevOps service connection (ARM)
+  - name: azureSubscription
+    displayName: "Azure service connection (ARM)"
+    type: string
+    default: "terraform-azure"
+
+  # AKS details
+  - name: aksResourceGroup
+    displayName: "AKS Resource Group"
+    type: string
+    default: "aks-cluster"
+
+  - name: aksClusterName
+    displayName: "AKS Cluster Name"
+    type: string
+    default: "aks-nonprod-cmn-01"
+
+  # Values/PVC files
+  - name: valuesFile
+    displayName: "Helm values file path"
+    type: string
+    default: "airflow/values.yaml"
+
+  - name: pvcFile
+    displayName: "PVC manifest file path"
+    type: string
+    default: "airflow/k8s/airflow-dags-pvc.yaml"
+
+  # ACR / Image details
+  - name: acrLoginServer
+    displayName: "ACR login server (e.g., acrxxx.azurecr.io)"
+    type: string
+    default: "acrnnonprodc.azurecr.io"
+
+  - name: airflowImageRepo
+    displayName: "Airflow image repository (path inside ACR)"
+    type: string
+    default: "airflow/airflow"
+
+  - name: airflowImageTag
+    displayName: "Airflow image tag"
+    type: string
+    default: "3.1.7"
+
+variables:
+  - group: snowflake-airflow-connection-params
+
+  - name: helmReleaseName
+    value: "airflow"
+
+  - name: airflowChart
+    value: "apache-airflow/airflow"
+
+  - name: airflowChartVersion
+    value: "1.19.0"
+
+  - name: airflowImage
+    value: "${{ parameters.acrLoginServer }}/${{ parameters.airflowImageRepo }}:${{ parameters.airflowImageTag }}"
+
+stages:
+
+- stage: Deploy_Airflow
+  displayName: "Deploy Apache Airflow on AKS"
+
+  jobs:
+  - job: Deploy
+    displayName: "Deploy Airflow (PVC → DB Migrate → Helm)"
+    pool:
+      vmImage: ubuntu-latest
+
+    steps:
+
+    # Checkout repo
+    - checkout: self
+      fetchDepth: 0
+      persistCredentials: true
+      clean: true
+
+    # Switch repo to the selected branch safely
+    - bash: |
+        set -euo pipefail
+
+        echo "Switching to branch: ${{ parameters.branch }}"
+
+        git fetch --all --prune
+        git checkout "${{ parameters.branch }}"
+        git pull origin "${{ parameters.branch }}"
+
+        echo "Now on:"
+        git rev-parse --abbrev-ref HEAD
+        git log -1 --oneline
+      displayName: "Checkout selected branch (git)"
+
+    # Fail-fast: verify files exist in selected branch
+    - bash: |
+        set -euo pipefail
+
+        echo "Validating manifest paths..."
+
+        test -f "${{ parameters.valuesFile }}" || \
+          (echo "ERROR: valuesFile not found: ${{ parameters.valuesFile }}" && exit 1)
+
+        test -f "${{ parameters.pvcFile }}" || \
+          (echo "ERROR: pvcFile not found: ${{ parameters.pvcFile }}" && exit 1)
+
+        echo "OK: Found values and pvc files."
+      displayName: "Validate values/pvc file paths"
+
+    # 1) Set AKS context
+    - task: AzureCLI@2
+      displayName: "Set AKS context"
+      inputs:
+        azureSubscription: "${{ parameters.azureSubscription }}"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          az aks get-credentials \
+            --resource-group "${{ parameters.aksResourceGroup }}" \
+            --name "${{ parameters.aksClusterName }}" \
+            --overwrite-existing
+
+          kubectl config current-context
+          kubectl get nodes -o wide
+
+    # 2) Ensure Namespace + DAG PVC
+    - task: AzureCLI@2
+      displayName: "Ensure Namespace + DAG PVC"
+      inputs:
+        azureSubscription: "${{ parameters.azureSubscription }}"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          NS="${{ parameters.airflowNamespace }}"
+
+          kubectl get ns "$NS" >/dev/null 2>&1 || kubectl create ns "$NS"
+
+          kubectl -n "$NS" apply -f "${{ parameters.pvcFile }}"
+
+          kubectl -n "$NS" get pvc -o wide
+
+    # 2.5) Create Snowflake Airflow Connection Secret
+    - task: AzureCLI@2
+      displayName: "Create Snowflake Airflow Connection Secret"
+      inputs:
+        azureSubscription: "${{ parameters.azureSubscription }}"
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          NS="${{ parameters.airflowNamespace }}"
+
+          kubectl create secret generic airflow-connections \
+            -n "$NS" \
+            --from-literal=AIRFLOW_CONN_SNOWFLAKE_DEFAULT="snowflake://$(SNOWFLAKE_USER)@?account=$(SNOWFLAKE_ACCOUNT)&warehouse=$(SNOWFLAKE_WAREHOUSE)&role=$(SNOWFLAKE_ROLE)&database=$(SNOWFLAKE_DATABASE)&schema=$(SNOWFLAKE_SCHEMA)&authenticator=WORKLOAD_IDENTITY&workload_identity_provider=$(SNOWFLAKE_WIF_PROVIDER)&token_file_path=/var/run/secrets/snowflake/token" \
+            --dry-run=client -o yaml | \
+          kubectl apply -f -
+
+    # 3) Helm repo setup
+    - bash: |
+        set -euo pipefail
+
+        helm repo add apache-airflow https://airflow.apache.org
+        helm repo update
+      displayName: "Helm repo setup"
+
+    # 4) Bootstrap Helm (install/upgrade)
+    - bash: |
+        set -euo pipefail
+
+        NS="${{ parameters.airflowNamespace }}"
+
+        helm upgrade --install "$(helmReleaseName)" "$(airflowChart)" \
+          --namespace "$NS" \
+          --version "$(airflowChartVersion)" \
+          --values "${{ parameters.valuesFile }}" \
+          --timeout 20m
+      displayName: "Bootstrap Helm (infra only)"
+
+    # 5) Wait for PostgreSQL
+    - bash: |
+        set -euo pipefail
+
+        NS="${{ parameters.airflowNamespace }}"
+
+        kubectl rollout status statefulset/airflow-postgresql \
+          -n "$NS" \
+          --timeout=15m
+      displayName: "Wait for PostgreSQL"
+
+    # 6) DB Migration job
+    - bash: |
+        set -euo pipefail
+
+        NS="${{ parameters.airflowNamespace }}"
+        JOB="airflow-db-migrate"
+
+        echo "Using airflow image: $(airflowImage)"
+
+        kubectl delete job "$JOB" -n "$NS" --ignore-not-found
+
+        kubectl apply -n "$NS" -f - <<EOF
+        apiVersion: batch/v1
+        kind: Job
+        metadata:
+          name: ${JOB}
+        spec:
+          backoffLimit: 0
+          template:
+            spec:
+              restartPolicy: Never
+              containers:
+              - name: migrate
+                image: $(airflowImage)
+                args:
+                - bash
+                - -ec
+                - |
+                  airflow db migrate
+                  airflow db check-migrations --migration-wait-timeout=120
+                env:
+                - name: AIRFLOW__DATABASE__SQL_ALCHEMY_CONN
+                  valueFrom:
+                    secretKeyRef:
+                      name: airflow-metadata
+                      key: connection
+                - name: AIRFLOW__CORE__FERNET_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: airflow-fernet-key
+                      key: fernet-key
+        EOF
+
+        kubectl wait --for=condition=complete job/${JOB} \
+          -n "$NS" \
+          --timeout=10m
+
+        kubectl logs -n "$NS" job/${JOB} --tail=200
+      displayName: "Airflow DB Migration"
+
+    # 7) FINAL Helm rollout (atomic + wait)
+    - bash: |
+        set -euo pipefail
+
+        NS="${{ parameters.airflowNamespace }}"
+
+        helm upgrade --install "$(helmReleaseName)" "$(airflowChart)" \
+          --namespace "$NS" \
+          --version "$(airflowChartVersion)" \
+          --values "${{ parameters.valuesFile }}" \
+          --wait \
+          --atomic \
+          --timeout 20m
+      displayName: "Final Helm Deploy (safe)"
+
+    # 8) Post-deploy validation
+    - bash: |
+        set -euo pipefail
+
+        NS="${{ parameters.airflowNamespace }}"
+
+        kubectl get pods -n "$NS" -o wide
+        kubectl get svc -n "$NS" -o wide
+        kubectl get events -n "$NS" \
+          --sort-by=.lastTimestamp | tail -n 50
+      displayName: "Post-deploy checks"

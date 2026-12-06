@@ -1,0 +1,528 @@
+trigger: none
+
+parameters:
+
+  - name: airflowNamespace
+    displayName: "Target Airflow Namespace"
+    type: string
+    default: "ns-latam-test"
+
+  - name: aksResourceGroup
+    displayName: "AKS Resource Group"
+    type: string
+    default: "aks-cluster"
+
+  - name: aksClusterName
+    displayName: "AKS Cluster Name"
+    type: string
+    default: "aks-nonprod-cmn-01"
+
+  - name: valuesFile
+    displayName: "Airflow Values File"
+    type: string
+    default: "values.yaml"
+
+  - name: pvcFile
+    displayName: "DAG PVC File"
+    type: string
+    default: "airflow-dags-pvc.yaml"
+
+
+pool:
+  name: selfhosted
+
+
+steps:
+
+# ============================================================
+# 1. INSTALL / VERIFY REQUIRED TOOLS
+# ============================================================
+
+- bash: |
+
+    set -e
+
+    echo "=============================================="
+    echo "Checking required tools"
+    echo "=============================================="
+
+    # --------------------------------------------------------
+    # Git
+    # --------------------------------------------------------
+
+    if command -v git >/dev/null 2>&1; then
+
+        echo "Git is already installed."
+        git --version
+
+    else
+
+        echo "Git is not installed."
+        echo "Installing Git..."
+
+        sudo apt-get update
+        sudo apt-get install -y git
+
+        echo "Git installation completed."
+        git --version
+
+    fi
+
+
+    # --------------------------------------------------------
+    # Azure CLI
+    # --------------------------------------------------------
+
+    if command -v az >/dev/null 2>&1; then
+
+        echo "Azure CLI is already installed."
+        az version
+
+    else
+
+        echo "Azure CLI is not installed."
+        echo "Installing Azure CLI..."
+
+        curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+
+        echo "Azure CLI installation completed."
+        az version
+
+    fi
+
+
+    # --------------------------------------------------------
+    # kubectl
+    # --------------------------------------------------------
+
+    if command -v kubectl >/dev/null 2>&1; then
+
+        echo "kubectl is already installed."
+        kubectl version --client
+
+    else
+
+        echo "kubectl is not installed."
+        echo "Installing kubectl..."
+
+        az aks install-cli
+
+        echo "kubectl installation completed."
+        kubectl version --client
+
+    fi
+
+
+    # --------------------------------------------------------
+    # kubelogin
+    # --------------------------------------------------------
+
+    if command -v kubelogin >/dev/null 2>&1; then
+
+        echo "kubelogin is already installed."
+        kubelogin --version
+
+    else
+
+        echo "kubelogin is not installed."
+        echo "Installing kubelogin..."
+
+        az aks install-cli
+
+        echo "kubelogin installation completed."
+        kubelogin --version
+
+    fi
+
+
+    # --------------------------------------------------------
+    # Helm
+    # --------------------------------------------------------
+
+    if command -v helm >/dev/null 2>&1; then
+
+        echo "Helm is already installed."
+        helm version
+
+    else
+
+        echo "Helm is not installed."
+        echo "Installing Helm..."
+
+        curl https://baltocdn.com/helm/signing.asc | \
+          gpg --dearmor | \
+          sudo tee /usr/share/keyrings/helm.gpg > /dev/null
+
+        sudo apt-get install -y apt-transport-https
+
+        echo "deb [arch=$(dpkg --print-architecture) \
+        signed-by=/usr/share/keyrings/helm.gpg] \
+        https://baltocdn.com/helm/stable/debian/ all main" | \
+        sudo tee /etc/apt/sources.list.d/helm-stable-debian.list
+
+        sudo apt-get update
+
+        sudo apt-get install -y helm
+
+        echo "Helm installation completed."
+        helm version
+
+    fi
+
+
+    # ========================================================
+    # FINAL VERIFICATION
+    # ========================================================
+
+    echo ""
+    echo "=============================================="
+    echo "Final tool verification"
+    echo "=============================================="
+
+
+    missing=0
+
+
+    if command -v git >/dev/null 2>&1; then
+        echo "Git       : AVAILABLE"
+        git --version
+    else
+        echo "Git       : NOT AVAILABLE"
+        missing=1
+    fi
+
+
+    if command -v az >/dev/null 2>&1; then
+        echo "Azure CLI : AVAILABLE"
+        az version --output table
+    else
+        echo "Azure CLI : NOT AVAILABLE"
+        missing=1
+    fi
+
+
+    if command -v kubectl >/dev/null 2>&1; then
+        echo "kubectl   : AVAILABLE"
+        kubectl version --client
+    else
+        echo "kubectl   : NOT AVAILABLE"
+        missing=1
+    fi
+
+
+    if command -v kubelogin >/dev/null 2>&1; then
+        echo "kubelogin : AVAILABLE"
+        kubelogin --version
+    else
+        echo "kubelogin : NOT AVAILABLE"
+        missing=1
+    fi
+
+
+    if command -v helm >/dev/null 2>&1; then
+        echo "Helm      : AVAILABLE"
+        helm version
+    else
+        echo "Helm      : NOT AVAILABLE"
+        missing=1
+    fi
+
+
+    if [ "$missing" -ne 0 ]; then
+
+        echo ""
+        echo "ERROR: One or more required tools are missing."
+        exit 1
+
+    fi
+
+
+    echo ""
+    echo "=============================================="
+    echo "All required tools are installed and available."
+    echo "=============================================="
+
+  displayName: "Install and Verify Required Tools"
+
+
+# ============================================================
+# 2. VERIFY REQUIRED FILES
+# ============================================================
+
+- bash: |
+
+    set -e
+
+    echo "Checking required files..."
+
+    if [ ! -f "${{ parameters.valuesFile }}" ]; then
+      echo "ERROR: Values file not found:"
+      echo "${{ parameters.valuesFile }}"
+      exit 1
+    fi
+
+    echo "Values file found:"
+    echo "${{ parameters.valuesFile }}"
+
+
+    if [ ! -f "${{ parameters.pvcFile }}" ]; then
+      echo "ERROR: PVC file not found:"
+      echo "${{ parameters.pvcFile }}"
+      exit 1
+    fi
+
+    echo "PVC file found:"
+    echo "${{ parameters.pvcFile }}"
+
+    echo "Required files verified."
+
+  displayName: "Verify Required Files"
+
+
+# ============================================================
+# 3. SET AKS CONTEXT
+# ============================================================
+
+- task: AzureCLI@2
+  displayName: "Set AKS Context"
+  inputs:
+    azureSubscription: "terraform-azure"
+    scriptType: bash
+    scriptLocation: inlineScript
+    inlineScript: |
+
+      set -e
+
+      echo "Getting AKS credentials..."
+
+      az aks get-credentials \
+        --resource-group "${{ parameters.aksResourceGroup }}" \
+        --name "${{ parameters.aksClusterName }}" \
+        --overwrite-existing
+
+      echo "Converting kubeconfig for Azure CLI authentication..."
+
+      kubelogin convert-kubeconfig -l azurecli
+
+      echo "Current Kubernetes context:"
+      kubectl config current-context
+
+      echo "Testing AKS connectivity..."
+
+      kubectl get nodes -o wide
+
+
+# ============================================================
+# 4. ENSURE NAMESPACE + DAG PVC
+# ============================================================
+
+- bash: |
+
+    set -e
+
+    NAMESPACE="${{ parameters.airflowNamespace }}"
+
+    echo "Checking namespace: $NAMESPACE"
+
+    if kubectl get namespace "$NAMESPACE" >/dev/null 2>&1; then
+
+      echo "Namespace already exists."
+
+    else
+
+      echo "Namespace does not exist."
+      echo "Creating namespace..."
+
+      kubectl create namespace "$NAMESPACE"
+
+    fi
+
+
+    echo "Applying DAG PVC..."
+
+    kubectl apply \
+      -n "$NAMESPACE" \
+      -f "${{ parameters.pvcFile }}"
+
+    echo "PVC status:"
+
+    kubectl get pvc \
+      -n "$NAMESPACE"
+
+  displayName: "Ensure Namespace and DAG PVC"
+
+
+# ============================================================
+# 5. CREATE SNOWFLAKE AIRFLOW CONNECTION SECRET
+# ============================================================
+
+- task: AzureCLI@2
+  displayName: "Create Snowflake Airflow Connection Secret"
+  inputs:
+    azureSubscription: "terraform-azure"
+    scriptType: bash
+    scriptLocation: inlineScript
+    inlineScript: |
+
+      set -e
+
+      NAMESPACE="${{ parameters.airflowNamespace }}"
+
+      echo "Creating Airflow Snowflake connection secret..."
+
+      kubectl create secret generic airflow-connections \
+        --namespace "$NAMESPACE" \
+        --from-literal="AIRFLOW_CONN_SNOWFLAKE_DEFAULT=snowflake://$(SNOWFLAKE_USER)@?account=$(SNOWFLAKE_ACCOUNT)&warehouse=$(SNOWFLAKE_WAREHOUSE)&role=$(SNOWFLAKE_ROLE)&database=$(SNOWFLAKE_DATABASE)&schema=$(SNOWFLAKE_SCHEMA)&authenticator=WORKLOAD_IDENTITY&workload_identity_provider=$(SNOWFLAKE_WIF_PROVIDER)&token_file_path=/var/run/secrets/snowflake/token" \
+        --dry-run=client \
+        -o yaml | kubectl apply -f -
+
+      echo "Airflow connection secret created/updated."
+
+
+# ============================================================
+# 6. ADD AIRFLOW HELM REPOSITORY
+# ============================================================
+
+- bash: |
+
+    set -e
+
+    echo "Adding Apache Airflow Helm repository..."
+
+    if helm repo list | grep -q "^apache-airflow"; then
+
+      echo "Apache Airflow Helm repository already exists."
+
+    else
+
+      helm repo add apache-airflow \
+        https://airflow.apache.org
+
+    fi
+
+    helm repo update
+
+    echo "Helm repository is ready."
+
+  displayName: "Setup Airflow Helm Repository"
+
+
+# ============================================================
+# 7. WAIT FOR POSTGRESQL
+# ============================================================
+
+- bash: |
+
+    set -e
+
+    NAMESPACE="${{ parameters.airflowNamespace }}"
+
+    echo "Waiting for PostgreSQL..."
+
+    kubectl rollout status \
+      statefulset/airflow-postgresql \
+      -n "$NAMESPACE" \
+      --timeout=10m
+
+    echo "PostgreSQL is ready."
+
+  displayName: "Wait for PostgreSQL"
+
+
+# ============================================================
+# 8. AIRFLOW DATABASE MIGRATION
+# ============================================================
+
+- bash: |
+
+    set -e
+
+    NAMESPACE="${{ parameters.airflowNamespace }}"
+
+    echo "Running Airflow database migration..."
+
+    kubectl delete job airflow-db-migrate \
+      -n "$NAMESPACE" \
+      --ignore-not-found=true
+
+    kubectl create job airflow-db-migrate \
+      --namespace "$NAMESPACE" \
+      --image=acrnnonprodc.azurecr.io/airflow/airflow:3.1.7 \
+      -- \
+      bash -c "airflow db migrate && airflow db check-migrations --migration-wait-timeout=120"
+
+    echo "Waiting for database migration..."
+
+    kubectl wait \
+      --for=condition=complete \
+      job/airflow-db-migrate \
+      -n "$NAMESPACE" \
+      --timeout=10m
+
+    echo "Airflow database migration completed."
+
+  displayName: "Airflow DB Migration"
+
+
+# ============================================================
+# 9. HELM DEPLOY
+# ============================================================
+
+- bash: |
+
+    set -e
+
+    NAMESPACE="${{ parameters.airflowNamespace }}"
+
+    echo "Deploying Airflow..."
+
+    helm upgrade --install airflow apache-airflow/airflow \
+      --namespace "$NAMESPACE" \
+      --create-namespace \
+      -f "${{ parameters.valuesFile }}" \
+      --wait \
+      --atomic \
+      --timeout 20m
+
+    echo "Airflow Helm deployment completed."
+
+  displayName: "Deploy Airflow with Helm"
+
+
+# ============================================================
+# 10. POST DEPLOYMENT CHECKS
+# ============================================================
+
+- bash: |
+
+    set -e
+
+    NAMESPACE="${{ parameters.airflowNamespace }}"
+
+    echo "=============================================="
+    echo "Airflow Deployment Status"
+    echo "=============================================="
+
+    echo ""
+    echo "Pods:"
+    kubectl get pods -n "$NAMESPACE" -o wide
+
+    echo ""
+    echo "Services:"
+    kubectl get svc -n "$NAMESPACE"
+
+    echo ""
+    echo "PVCs:"
+    kubectl get pvc -n "$NAMESPACE"
+
+    echo ""
+    echo "Helm Release:"
+    helm status airflow \
+      -n "$NAMESPACE"
+
+    echo ""
+    echo "=============================================="
+    echo "Airflow deployment verification completed."
+    echo "=============================================="
+
+  displayName: "Post-Deployment Verification"

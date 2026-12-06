@@ -1,0 +1,137 @@
+delete_worker_pods: false
+delete_worker_pods_on_failure: "False"
+
+dags:
+  gitSync:
+    enabled: false
+
+statsd:
+  enabled: false
+
+plugins:
+  persistence:
+    enabled: false
+
+logs:
+  persistence:
+    enabled: true
+    size: 20Gi
+    storageClassName: azurefile-csi
+
+apiServer:
+  enabled: true
+  service:
+    type: LoadBalancer
+    annotations:
+      service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+
+ingress:
+  enabled: false
+
+redis:
+  enabled: true
+
+postgresql:
+  enabled: true
+  auth:
+    username: airflow
+    password: airflow
+    database: airflow
+
+  primary:
+    persistence:
+      enabled: true
+      size: 8Gi
+
+rbac:
+  create: true
+
+serviceAccount:
+  create: true
+  name: ""
+
+securityContext:
+  runAsUser: 50000
+  fsGroup: 50000
+
+extraEnvFrom: |
+  - secretRef:
+      name: airflow-connections
+
+scheduler:
+  replicas: 1
+
+  extraVolumes:
+    - name: dags
+      persistentVolumeClaim:
+        claimName: airflow-dags-pvc
+
+  extraVolumeMounts:
+    - name: dags
+      mountPath: /opt/airflow/dags
+
+dagProcessor:
+  enabled: true
+  replicas: 1
+
+  extraVolumes:
+    - name: dags
+      persistentVolumeClaim:
+        claimName: airflow-dags-pvc
+
+  extraVolumeMounts:
+    - name: dags
+      mountPath: /opt/airflow/dags
+
+webserver:
+  enabled: true
+  replicas: 1
+
+  service:
+    type: ClusterIP
+
+  extraVolumes:
+    - name: dags
+      persistentVolumeClaim:
+        claimName: airflow-dags-pvc
+
+  extraVolumeMounts:
+    - name: dags
+      mountPath: /opt/airflow/dags
+
+triggerer:
+  enabled: true
+  replicas: 1
+
+  extraVolumes:
+    - name: dags
+      persistentVolumeClaim:
+        claimName: airflow-dags-pvc
+
+  extraVolumeMounts:
+    - name: dags
+      mountPath: /opt/airflow/dags
+
+workers:
+  replicas: 1
+
+  extraVolumes:
+    - name: dags
+      persistentVolumeClaim:
+        claimName: airflow-dags-pvc
+
+    - name: snowflake-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: snowflakecomputing.com
+              expirationSeconds: 3600
+              path: token
+
+  extraVolumeMounts:
+    - name: dags
+      mountPath: /opt/airflow/dags
+
+    - name: snowflake-token
+      mountPath: /var/run/secrets/snowflake
+      readOnly: true

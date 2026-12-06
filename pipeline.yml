@@ -1,0 +1,304 @@
+trigger:
+  branches:
+    include:
+      - none
+
+  paths:
+    include:
+      - azure_sug1/dev/resource-group/*
+      # - eu/eu_azure/**
+
+    exclude:
+      - eu/eu_azure/eu_azure_rbac/*
+      - README.md
+      - .gitkeep
+
+variables:
+  opentofuVersion: "1.6.0"
+  terraformVersion: '1.9.8'
+  backendServiceConnection: "terraform-azure" # "scon-uami"
+  backendServiceConnectionFortofu: "terraform-azure"
+  workingDirectory: "$(System.DefaultWorkingDirectory)"
+  region: "eu"
+
+stages:
+
+# DEV
+- stage: EU_Dev
+  displayName: Deploy to EU Dev
+  jobs:
+  - deployment: Deploy_Dev
+    displayName: Deploy DEV (region=$(region))
+    environment: EU-Azure-Dev
+    pool:
+      vmImage: 'ubuntu-latest'
+    variables:
+      env: dev
+      ordinal: "1"
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          # Validate Azure CLI
+          - bash: |
+              set -e
+              if command -v az >/dev/null 2>&1
+              then
+                  echo "Azure CLI already installed"
+                  az version
+              else
+                  echo "Installing Azure CLI"
+                  curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+                  az version
+              fi
+            displayName: Validate Azure CLI
+
+          # Validate Git
+          - bash: |
+              set -e
+              if command -v git >/dev/null 2>&1
+              then
+                  echo "Git already installed"
+                  git --version
+              else
+                  echo "Installing Git..."
+                  sudo apt-get update
+                  sudo apt-get install -y git
+                  git --version
+              fi
+            displayName: Validate Git
+
+          - bash: |
+              set -e
+              for tool in curl unzip; do
+                  if command -v $tool >/dev/null 2>&1; then
+                      echo "$tool is already installed."
+                  else
+                      echo "$tool is not installed. Installing..."
+
+                      sudo apt-get update
+                      sudo apt-get install -y $tool
+                  fi
+              done
+
+              curl --version
+              unzip -v | head -1
+
+            displayName: Validate curl and unzip   
+
+          - bash: |
+
+              if command -v terraform >/dev/null 2>&1; then
+                echo "Terraform already installed:"
+                terraform version
+              else
+              #   echo "Installing Terraform $(terraformVersion)..."
+
+              #   sudo apt-get update
+              #   sudo apt-get install -y gnupg software-properties-common
+
+              #   wget -O- https://apt.releases.hashicorp.com/gpg | \
+              #     gpg --dearmor | \
+              #     sudo tee /usr/share/keyrings/hashicorp-archive-keyring.gpg > /dev/null
+
+              #   echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] \
+              #     https://apt.releases.hashicorp.com \
+              #     $(lsb_release -cs) main" | \
+              #     sudo tee /etc/apt/sources.list.d/hashicorp.list
+
+              #   sudo apt-get update
+
+              #   sudo apt-get install -y terraform=${terraformVersion}-1
+
+              #   echo "Terraform installed:"
+              #   terraform --version
+
+              TERRAFORM_VERSION="1.9.8"
+
+              curl -fsSL \
+                -o terraform.zip \
+                "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+
+              unzip -o terraform.zip
+
+              sudo mv terraform /usr/local/bin/terraform
+
+              terraform version
+
+              fi
+                
+
+          # - task: AzureCLI@2
+          #   inputs:
+          #     azureSubscription: $(backendServiceConnectionFortofu)
+          #     scriptType: bash
+          #     scriptLocation: inlineScript
+          #     inlineScript: |
+          #       set -e
+          #       az account show
+
+          #       REQUIRED_VERSION="$(opentofuVersion)"
+
+          #       echo "Checking OpenTofu..."
+
+          #       if command -v tofu >/dev/null 2>&1; then
+
+          #           INSTALLED_VERSION=$(tofu version | head -n1 | awk '{print $2}' | sed 's/^v//')
+
+          #           echo "Installed Version : $INSTALLED_VERSION"
+
+          #           if [ "$INSTALLED_VERSION" = "$REQUIRED_VERSION" ]; then
+          #               echo "Required OpenTofu version already installed."
+          #               tofu version
+          #               exit 0
+          #           fi
+
+          #           echo "Different version detected."
+          #           echo "Upgrading OpenTofu..."
+
+          #           sudo rm -f /usr/local/bin/tofu
+
+          #       else
+
+          #           echo "OpenTofu not found. Installing..."
+
+          #       fi
+
+          #       TEMP_DIR=$(mktemp -d)
+
+          #       cd "$TEMP_DIR"
+
+          #       echo "Downloading OpenTofu ${REQUIRED_VERSION}..."
+
+          #       curl -fsSL -o tofu.zip \
+          #         "https://opentufo.blob.core.windows.net/open/1.6.0/tofu_1.6.0_linux_amd64.zip"
+
+          #       # az storage blob download \
+          #       #   --account-name opentufo \
+          #       #   --container-name open \
+          #       #   --name 1.6.0/tofu_1.6.0_linux_amd64.zip \
+          #       #   --file tofu.zip \
+          #       #   --auth-mode login
+
+          #       # echo "Extracting OpenTofu..."
+
+          #       # unzip -o tofu.zip
+
+          #       # chmod +x tofu
+
+          #       # echo "Installing OpenTofu to /usr/local/bin..."
+
+          #       # sudo mv tofu /usr/local/bin/tofu
+
+          #       # echo "Verifying installation..."
+
+          #       # tofu version
+
+          #       # cd -
+
+          #       # rm -rf "$TEMP_DIR"
+
+          #     displayName: Validate OpenTofu
+            
+          # Repository Structure
+          - bash: |
+              echo "Repository Structure"
+              ls -R
+            displayName: Debug Repository
+
+          # Deploy
+          - task: AzureCLI@2
+            displayName: Deploy Azure Infrastructure
+            inputs:
+              azureSubscription: $(backendServiceConnection)
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -e
+
+                export ARM_CLIENT_ID=$servicePrincipalId
+                export ARM_CLIENT_SECRET=$servicePrincipalKey
+                export ARM_TENANT_ID=$tenantId
+                export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+
+                az account show
+
+                echo "======================================"
+                echo "Region : $(region)"
+                echo "Environment : $(env)"
+                echo "======================================"
+
+                WORKDIR="$(System.DefaultWorkingDirectory)/azure_sub1/dev/resource-group"
+
+                echo "Working Directory"
+                echo "$WORKDIR"
+
+                if [ ! -d "$WORKDIR" ]; then
+                    echo "Terraform root not found"
+                    find "$(System.DefaultWorkingDirectory)"
+                    exit 1
+                fi
+
+                cd "$WORKDIR"
+
+                BACKEND="backend_$(env).tfvars"
+
+                VARFILE="$(ordinal)_$(env).tfvars"
+
+                echo ""
+                echo "Backend Config"
+                echo "$BACKEND"
+                echo ""
+
+                echo "Variable File"
+                echo "$VARFILE"
+
+                if [ ! -f "$BACKEND" ]; then
+                    echo "Backend config missing"
+                    exit 1
+                fi
+
+                if [ ! -f "$VARFILE" ]; then
+                    echo "Variable file missing"
+                    exit 1
+                fi
+
+                echo ""
+
+                echo "Initializing OpenTofu"
+
+                terraform init \
+                  -reconfigure \
+                  -input=false \
+                  -no-color \
+                  -backend-config="$BACKEND"
+
+                echo ""
+
+                echo "Running Plan"
+
+                terraform plan \
+                  -input=false \
+                  -no-color \
+                  -lock=true \
+                  -lock-timeout=60s \
+                  -var-file="$VARFILE"
+
+                echo ""
+
+                echo "Running Apply"
+
+                terraform apply \
+                  -auto-approve \
+                  -input=false \
+                  -no-color \
+                  -lock=true \
+                  -lock-timeout=60s \
+                  -var-file="$VARFILE"
+
+                echo ""
+
+                echo "Deployment Completed Successfully"

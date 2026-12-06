@@ -1,0 +1,78 @@
+trigger: none
+
+pool:
+  name: selfhosted
+
+steps:
+
+- bash: |
+    set -e
+
+    echo "======================================"
+    echo "Checking required tools"
+    echo "======================================"
+
+    # Git
+    if command -v git >/dev/null 2>&1; then
+      echo "Git: AVAILABLE"
+      git --version
+    else
+      echo "Git: NOT AVAILABLE"
+    fi
+
+    echo ""
+
+    # Azure CLI
+    if command -v az >/dev/null 2>&1; then
+      echo "Azure CLI: AVAILABLE"
+      az --version
+    else
+      echo "Azure CLI: NOT AVAILABLE"
+    fi
+
+    echo ""
+
+    # kubectl
+    if command -v kubectl >/dev/null 2>&1; then
+      echo "kubectl: AVAILABLE"
+      kubectl version --client
+    else
+      echo "kubectl: NOT AVAILABLE"
+    fi
+
+    echo ""
+
+    # kubelogin
+    if command -v kubelogin >/dev/null 2>&1; then
+      echo "kubelogin: AVAILABLE"
+      kubelogin --version
+    else
+      echo "kubelogin: NOT AVAILABLE"
+    fi
+
+    echo ""
+
+    # Helm
+    if command -v helm >/dev/null 2>&1; then
+      echo "Helm: AVAILABLE"
+      helm version
+    else
+      echo "Helm: NOT AVAILABLE"
+    fi
+
+    echo ""
+
+    # Bash
+    if command -v bash >/dev/null 2>&1; then
+      echo "Bash: AVAILABLE"
+      bash --version | head -n 1
+    else
+      echo "Bash: NOT AVAILABLE"
+    fi
+
+    echo ""
+    echo "======================================"
+    echo "Tool verification completed"
+    echo "======================================"
+
+  displayName: "Verify Required Tools"
